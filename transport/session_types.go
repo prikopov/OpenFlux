@@ -29,3 +29,8 @@ type PeerParameterProvider interface {
 // ControlHandler receives decoded control packets from the peer. It runs in
 // its own goroutine, so it may block without stalling the receive loop.
 type ControlHandler func(subtype control.Subtype, payload []byte)
+
+// PeerChanged reports an exit peer appearing or going silent. It fires on
+// Session state transitions, not on every packet, and only on the exit
+// side; a client session always has exactly one peer.
+type PeerChanged func(peer PeerID, added bool)

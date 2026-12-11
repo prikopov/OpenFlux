@@ -13,7 +13,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
-// Session is one logical session between a client and an exit node.
+// Session multiplexes independent clients on an exit; a client holds one exit.
 type Session struct {
 	mu sync.Mutex
 
@@ -47,6 +47,18 @@ type Session struct {
 
 	dataCallback    func([]byte)
 	controlCallback ControlHandler
+
+	// peers holds one entry per peer the Session has accepted: every
+	// client on the exit side, the single exit on the client side. The
+	// session-level fields above keep serving the legacy single-peer
+	// paths (classic fallback, Manager status); these carry the
+	// per-peer state the multi-peer exit needs.
+	peers       map[PeerID]*peerSession
+	peerChanged PeerChanged
+	// Retain only identities after eviction: with a stable exit challenge,
+	// replaying an old hello must not resurrect a cleared replay window.
+	// A live client recovers by resetting to a fresh Local identity.
+	retiredPeers map[PeerID]struct{}
 
 	done chan struct{}
 	once sync.Once
@@ -212,6 +224,8 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 		params:           p,
 		exit:             exit,
 		links:            make(map[string]*transportLink),
+		peers:            make(map[PeerID]*peerSession),
+		retiredPeers:     make(map[PeerID]struct{}),
 		done:             make(chan struct{}),
 		handshakeTimeout: 20 * time.Second,
 		helloInterval:    250 * time.Millisecond,
@@ -615,6 +629,44 @@ func (s *Session) keepaliveLoop() {
 			s.resetLocked()
 			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", s.linkTimeout)
 		}
+		if s.exit {
+			var evicted []PeerID
+			type probe struct {
+				peer PeerID
+				link *transportLink
+			}
+			var probes []probe
+			for id, ps := range s.peers {
+				if (ps.keepalive && time.Since(ps.lastHeard) >= s.linkTimeout) ||
+					(!ps.ready && time.Since(ps.lastHeard) >= candidateTTL) {
+					delete(s.peers, id)
+					if ps.ready {
+						s.retiredPeers[id] = struct{}{}
+						evicted = append(evicted, id)
+					}
+					continue
+				}
+				if ps.ready {
+					for _, l := range s.links {
+						if l.started && !l.dead {
+							probes = append(probes, probe{id, l})
+						}
+					}
+				}
+			}
+			s.refreshDefaultPeerLocked()
+			cb := s.peerChanged
+			s.mu.Unlock()
+			for _, id := range evicted {
+				if cb != nil {
+					cb(id, false)
+				}
+			}
+			for _, p := range probes {
+				_ = s.sendControlToVia(p.peer, p.link, control.SubtypeLinkPing, nil)
+			}
+			continue
+		}
 		var quiet []*transportLink
 		if s.ready {
 			for _, name := range s.order {
@@ -645,6 +697,7 @@ func (s *Session) peerSilentLocked() bool {
 }
 
 func (s *Session) resetLocked() {
+	clear(s.peers)
 	s.ready = false
 	s.peer = [32]byte{}
 	s.remote = PeerParameters{}
@@ -653,6 +706,20 @@ func (s *Session) resetLocked() {
 	s.candidate = nil
 	if _, err := rand.Read(s.local[:]); err != nil {
 		utils.Debugf("[SESSION] new challenge: %v", err)
+	}
+}
+
+// Keep the unscoped compatibility API attached to one ready peer.
+func (s *Session) refreshDefaultPeerLocked() {
+	if ps := s.peers[PeerID(s.peer)]; ps != nil && ps.ready {
+		return
+	}
+	s.ready, s.peer, s.remote = false, [32]byte{}, PeerParameters{}
+	for id, ps := range s.peers {
+		if ps.ready {
+			s.ready, s.peer, s.remote = true, id, ps.params
+			return
+		}
 	}
 }
 
@@ -942,12 +1009,24 @@ func (s *Session) buildHello() *control.Envelope {
 
 func (s *Session) helloVia(name string) error {
 	s.mu.Lock()
+	peer := PeerID(s.peer)
+	s.mu.Unlock()
+	return s.helloViaPeer(name, peer)
+}
+
+func (s *Session) helloViaPeer(name string, id PeerID) error {
+	s.mu.Lock()
 	link, ok := s.links[name]
 	if !ok {
 		s.mu.Unlock()
 		return fmt.Errorf("transport %q not found", name)
 	}
 	env := s.buildHello()
+	env.Peer = id
+	env.Hello.Ready = 0
+	if ps := s.peers[id]; ps != nil && ps.ready {
+		env.Hello.Ready = 1
+	}
 	local, peer, ready := s.local, s.peer, s.ready
 	s.mu.Unlock()
 
@@ -980,24 +1059,37 @@ func (s *Session) Send(p []byte) error {
 		s.mu.Unlock()
 		return ErrNegotiationPending
 	}
-	if err := permittedPacket(p, s.remote); err != nil {
+	peer := PeerID(s.peer)
+	s.mu.Unlock()
+	return s.SendTo(peer, p)
+}
+
+// SendTo sends IPv4 using only the selected peer's limits and sequence space.
+func (s *Session) SendTo(peer PeerID, p []byte) error {
+	s.mu.Lock()
+	ps := s.peers[peer]
+	if ps == nil || !ps.ready || s.stopped {
+		s.mu.Unlock()
+		return ErrNegotiationPending
+	}
+	if err := permittedPacket(p, ps.params); err != nil {
 		s.mu.Unlock()
 		return err
 	}
-	if s.sequence == ^uint64(0) {
+	if ps.sequence == ^uint64(0) {
 		s.mu.Unlock()
 		return errors.New("session sequence exhausted; restart both peers")
 	}
-	s.sequence++
-	seq := s.sequence
+	ps.sequence++
+	seq := ps.sequence
 	env := &control.Envelope{
 		Kind:  control.KindIPv4,
 		Role:  s.roleLocked(),
 		Local: s.local,
-		Peer:  s.peer,
+		Peer:  peer,
 		Data:  &control.DataTail{Sequence: seq},
 	}
-	links := s.liveLinksLocked()
+	links := s.liveLinksForLocked(ps)
 	s.mu.Unlock()
 
 	if len(links) == 0 {
@@ -1020,6 +1112,39 @@ func (s *Session) Send(p []byte) error {
 		utils.Debugf("[SESSION] send IPv4 #%d seq=%d via %q size=%d proto=%d", n, seq, chosen.name, len(p), p[9])
 	}
 	return chosen.batched.Send(raw)
+}
+
+// ReceiveFrom installs a callback for an accepted peer. Unknown peers are ignored.
+func (s *Session) ReceiveFrom(peer PeerID, cb func([]byte)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ps := s.peers[peer]; ps != nil {
+		ps.dataCB = cb
+	}
+}
+
+func (s *Session) PeerConnected(peer PeerID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ps := s.peers[peer]
+	return ps != nil && ps.ready && !s.stopped && (!ps.keepalive || time.Since(ps.lastHeard) < s.linkTimeout) && len(s.liveLinksForLocked(ps)) > 0
+}
+
+func (s *Session) PeerParametersFor(peer PeerID) (PeerParameters, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ps := s.peers[peer]; ps != nil && ps.ready && !s.stopped {
+		return ps.params, true
+	}
+	return PeerParameters{}, false
+}
+
+// SetPeerChanged installs the exit-side lifecycle callback. It runs without s.mu;
+// added means handshake-ready, removed means evicted after silence.
+func (s *Session) SetPeerChanged(cb PeerChanged) {
+	s.mu.Lock()
+	s.peerChanged = cb
+	s.mu.Unlock()
 }
 
 // liveLinksLocked returns the carriers to route through, in priority order.
@@ -1050,6 +1175,37 @@ func (s *Session) liveLinksLocked() []*transportLink {
 	return out
 }
 
+func (s *Session) liveLinksForLocked(ps *peerSession) []*transportLink {
+	if !s.exit {
+		return s.liveLinksLocked()
+	}
+	var out []*transportLink
+	for _, name := range s.order {
+		l := s.links[name]
+		if s.connectedLocked(l) && time.Since(ps.heard[name]) < s.linkTimeout {
+			out = append(out, l)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, name := range s.order {
+		if l := s.links[name]; s.connectedLocked(l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (ps *peerSession) heardOn(link *transportLink) {
+	ps.lastHeard = time.Now()
+	if ps.heard == nil {
+		ps.heard = make(map[string]time.Time)
+	}
+	ps.heard[link.name] = ps.lastHeard
+	link.lastHeard = ps.lastHeard
+}
+
 func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
 	s.mu.Lock()
 	links := s.liveLinksLocked()
@@ -1061,6 +1217,13 @@ func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
 }
 
 func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, payload []byte) error {
+	s.mu.Lock()
+	peer := PeerID(s.peer)
+	s.mu.Unlock()
+	return s.sendControlToVia(peer, link, subtype, payload)
+}
+
+func (s *Session) sendControlToVia(peer PeerID, link *transportLink, subtype control.Subtype, payload []byte) error {
 	if subtype == 0 {
 		return errors.New("session: empty control subtype")
 	}
@@ -1068,7 +1231,8 @@ func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, p
 		return fmt.Errorf("session: control payload too large (%d bytes)", len(payload))
 	}
 	s.mu.Lock()
-	if !s.ready || s.stopped {
+	ps := s.peers[peer]
+	if ps == nil || !ps.ready || s.stopped {
 		s.mu.Unlock()
 		return ErrNegotiationPending
 	}
@@ -1076,7 +1240,7 @@ func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, p
 		Kind:  control.KindControl,
 		Role:  s.roleLocked(),
 		Local: s.local,
-		Peer:  s.peer,
+		Peer:  peer,
 		Control: &control.ControlTail{
 			Subtype:    subtype,
 			Flags:      0,
@@ -1162,7 +1326,7 @@ func (s *Session) receiveClassic(link *transportLink, p []byte) {
 			s.cntClassicDrop.Add(1)
 			s.mu.Unlock()
 			if utils.Throttled("session.classic.busy", 30*time.Second) {
-				utils.Infof("[SESSION] classic packets on %q ignored: a Session client is active (one client per exit; another device uses the same key?)", link.name)
+				utils.Infof("[SESSION] classic packets on %q ignored: Session clients are active", link.name)
 			}
 			return
 		}
@@ -1251,6 +1415,11 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		utils.Debugf("[SESSION] hello #%d from %q REJECT: zero local", n, link.name)
 		return
 	}
+	if _, retired := s.retiredPeers[PeerID(sender)]; retired {
+		s.cntHelloReject.Add(1)
+		s.mu.Unlock()
+		return
+	}
 	params := PeerParameters{
 		Capabilities:  control.Capabilities(env.Hello.Capabilities),
 		MaxPacketSize: int(env.Hello.MaxPacketSize),
@@ -1268,14 +1437,15 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 	utils.Debugf("[SESSION] hello #%d from %q sender=%s peer=%s echo=%v zero=%v ready=%v established=%v ourLocal=%s",
 		n, link.name, shortID(sender), shortID(env.Peer), echo, zero, env.Hello.Ready == 1, s.ready, shortID(s.local))
 
-	if s.ready && sender != s.peer {
+	if !s.exit && s.ready && sender != s.peer {
 		utils.Debugf("[SESSION] hello from unknown sender %s while established with %s; offering challenge",
 			shortID(sender), shortID(s.peer))
 		s.offerReplacementLocked(link, sender, params, env)
 		return
 	}
-	if s.ready && (params.Capabilities&s.params.Capabilities != s.remote.Capabilities ||
-		minInt(params.MaxPacketSize, s.params.MaxPacketSize) != s.remote.MaxPacketSize) {
+	ps := s.peers[PeerID(sender)]
+	if ps != nil && ps.ready && (params.Capabilities&s.params.Capabilities != ps.params.Capabilities ||
+		minInt(params.MaxPacketSize, s.params.MaxPacketSize) != ps.params.MaxPacketSize) {
 		s.cntHelloReject.Add(1)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] hello #%d from %q REJECT: params changed while established", n, link.name)
@@ -1287,23 +1457,40 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		utils.Debugf("[SESSION] hello #%d from %q REJECT: stale peer echo", n, link.name)
 		return
 	}
-	changed := sender != s.peer
-	wasReady := s.ready
-	s.peer = sender
+	changed := ps == nil
+	if ps == nil {
+		if !s.exit {
+			clear(s.peers)
+		}
+		ps = &peerSession{}
+		s.peers[PeerID(sender)] = ps
+	}
+	wasReady := ps.ready
 	if echo {
-		s.remote = PeerParameters{
+		ps.params = PeerParameters{
 			Capabilities:  params.Capabilities & s.params.Capabilities,
 			MaxPacketSize: minInt(params.MaxPacketSize, s.params.MaxPacketSize),
 		}
+		ps.ready = true
+		if !s.ready || !s.exit {
+			s.peer, s.remote = sender, ps.params
+		}
 		s.ready = true
 	}
-	link.lastHeard = time.Now()
+	if !s.exit && !s.ready {
+		s.peer = sender
+	}
+	ps.heardOn(link)
 	var names []string
 	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) {
 		names = append(names, s.order...)
 	}
-	peer := s.peer
+	peer := sender
+	cb := s.peerChanged
 	s.mu.Unlock()
+	if s.exit && echo && !wasReady && cb != nil {
+		cb(PeerID(sender), true)
+	}
 
 	s.cntHelloAccept.Add(1)
 	if echo && !wasReady && !s.exit && (s.classicSeen || !s.classicSince.IsZero()) {
@@ -1317,12 +1504,15 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 			n, link.name, shortID(peer))
 	}
 	for _, name := range names {
-		if err := s.helloVia(name); err != nil {
+		if err := s.helloViaPeer(name, PeerID(sender)); err != nil {
 			utils.Debugf("[SESSION] hello reply via %q: %v", name, err)
 		}
 	}
 }
 
+// offerReplacementLocked is only for a client replacing its single exit.
+// Exit sessions instead negotiate each sender independently in receiveHello,
+// keeping s.local stable so another client's identity and replay state survive.
 func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
 	now := time.Now()
 	cand := s.candidate
@@ -1338,6 +1528,8 @@ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, p
 			MaxPacketSize: minInt(params.MaxPacketSize, s.params.MaxPacketSize),
 		}
 		s.sequence, s.highest, s.window = 0, 0, replayWindow{}
+		clear(s.peers)
+		s.peers[PeerID(sender)] = &peerSession{params: s.remote, ready: true, lastHeard: now}
 		s.peerKeepalive = false
 		s.candidate = nil
 		for _, l := range s.links {
@@ -1347,9 +1539,6 @@ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, p
 		names := append([]string(nil), s.order...)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] peer REPLACED by %s after fresh challenge echo", shortID(sender))
-		if s.exit {
-			utils.Infof("[SESSION] a new client took over the session on %q: the previous one restarted, or two devices use the same key (the exit serves one client at a time)", link.name)
-		}
 		for _, name := range names {
 			_ = s.helloVia(name)
 		}
@@ -1418,28 +1607,32 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 		utils.Debugf("[SESSION] IPv4 from %q dropped: session not ready/stopped", link.name)
 		return
 	}
-	if env.Local != s.peer || env.Peer != s.local {
+	ps := s.peers[PeerID(env.Local)]
+	if ps == nil || !ps.ready || env.Peer != s.local {
 		s.cntDataDrop.Add(1)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] IPv4 from %q dropped: challenge mismatch", link.name)
 		return
 	}
 	payload := p[control.EnvelopeSize:]
-	if err := permittedPacket(payload, s.remote); err != nil {
+	if err := permittedPacket(payload, ps.params); err != nil {
 		s.cntDataDrop.Add(1)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] IPv4 from %q dropped: %v", link.name, err)
 		return
 	}
-	if !s.acceptSequenceLocked(env.Data.Sequence) {
+	if !ps.acceptSequenceLocked(env.Data.Sequence) {
 		s.cntDataDrop.Add(1)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] IPv4 from %q dropped: replay/out-of-window seq=%d (highest=%d)",
 			link.name, env.Data.Sequence, s.highest)
 		return
 	}
-	link.lastHeard = time.Now()
+	ps.heardOn(link)
 	cb := s.dataCallback
+	if ps.dataCB != nil {
+		cb = ps.dataCB
+	}
 	s.mu.Unlock()
 	n := s.cntDataRecv.Add(1)
 	if n == 1 || n%100 == 0 {
@@ -1462,24 +1655,32 @@ func (s *Session) receiveControl(link *transportLink, p []byte, env *control.Env
 		utils.Debugf("[SESSION] control from %q dropped: session not ready/stopped", link.name)
 		return
 	}
-	if env.Local != s.peer || env.Peer != s.local {
+	ps := s.peers[PeerID(env.Local)]
+	if ps == nil || !ps.ready || env.Peer != s.local {
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] control from %q dropped: challenge mismatch", link.name)
 		return
 	}
-	link.lastHeard = time.Now()
+	ps.heardOn(link)
 	switch env.Control.Subtype {
 	case control.SubtypeLinkPing:
+		ps.keepalive = true
+		if !s.exit {
+			s.peerKeepalive = true
+		}
 		noPong := s.noPong
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] LinkPing from %q -> pong", link.name)
 		if noPong {
 			return
 		}
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPong, nil) }()
+		go func() { _ = s.sendControlToVia(PeerID(env.Local), link, control.SubtypeLinkPong, nil) }()
 		return
 	case control.SubtypeLinkPong:
-		s.peerKeepalive = true
+		ps.keepalive = true
+		if !s.exit {
+			s.peerKeepalive = true
+		}
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] LinkPong from %q: peer keepalive enabled", link.name)
 		return
@@ -1530,6 +1731,13 @@ func (w *replayWindow) clear(seq uint64) {
 // acceptSequenceLocked accepts each sequence number at most once, and only
 // within replayWindowSize of the newest one seen. Caller holds s.mu.
 func (s *Session) acceptSequenceLocked(seq uint64) bool {
+	ps := peerSession{highest: s.highest, window: s.window}
+	ok := ps.acceptSequenceLocked(seq)
+	s.highest, s.window = ps.highest, ps.window
+	return ok
+}
+
+func (s *peerSession) acceptSequenceLocked(seq uint64) bool {
 	if seq == 0 {
 		return false
 	}
@@ -1582,6 +1790,9 @@ func (s *Session) Stats() TransportStats {
 // connected while nothing gets through.
 func (s *Session) MarkStalled(name string) {
 	s.mu.Lock()
+	for _, ps := range s.peers {
+		delete(ps.heard, name)
+	}
 	if l, ok := s.links[name]; ok && !l.lastHeard.IsZero() {
 		l.lastHeard = time.Time{}
 		utils.Debugf("[SESSION] %q stalled: routing around it until the peer is heard on it", name)

@@ -82,8 +82,7 @@ func hello(t *testing.T, local, peer [32]byte) []byte {
 	return raw
 }
 
-// Old hellos replayed from a carrier must not displace the established
-// peer: only an echo of a challenge minted for the new sender does.
+// Other senders and stale hellos must never displace an established peer.
 func TestSessionIgnoresReplayedHellos(t *testing.T) {
 	client, exit, _, _ := linkedSessions(t, "direct")
 	var got atomic.Int32
@@ -116,14 +115,11 @@ func TestSessionIgnoresReplayedHellos(t *testing.T) {
 	}
 	eventually(t, "data from the established client", func() bool { return got.Load() == 1 })
 
+	exit.receive(link, hello(t, stranger, current))
 	exit.mu.Lock()
-	fresh := exit.candidate.local
+	coexist := exit.peers[PeerID(peer)].ready && exit.peers[PeerID(stranger)].ready && exit.local == current
 	exit.mu.Unlock()
-	exit.receive(link, hello(t, stranger, fresh))
-	exit.mu.Lock()
-	replaced := exit.peer == stranger && exit.local == fresh
-	exit.mu.Unlock()
-	if !replaced {
-		t.Fatal("an echo of the fresh challenge did not replace the peer")
+	if !coexist {
+		t.Fatal("the second peer did not coexist with the established peer")
 	}
 }
